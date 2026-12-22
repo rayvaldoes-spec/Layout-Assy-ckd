@@ -2680,12 +2680,13 @@
         rebuildGizmo();
         renderBOMPanel();
         saveWorkspaceAuto();
-        const connNow = detectKarakuriConveyorConnection();
-        const pushedBoxes = findBoxesOnAllKarakuris();
-        if (connNow.connected) {
-          toast('Karakuri TERSAMBUNG ke Roller Conveyor! Klik "Simulasi" untuk mendorong & mengalirkan box.');
-        } else if (pushedBoxes.length && state.selectedIds.some(id => pushedBoxes.some(pb => pb.box.id === id))) {
-          toast('Box terdeteksi di atas Karakuri! Klik "Simulasi" agar ikut terdorong pendorong tipis kuning.');
+        const simPlan = buildIndependentSimPlan();
+        const onKrk = state.selectedIds.some(id => simPlan.karakuriBoxIds.has(id));
+        const onCnv = state.selectedIds.some(id => simPlan.conveyorBoxIds.has(id));
+        if (onKrk) {
+          toast('Box terdeteksi di atas Karakuri! Klik "Simulasi" untuk menggerakkan Karakuri tersebut.');
+        } else if (onCnv) {
+          toast('Box terdeteksi di atas Konveyer Roller! Klik "Simulasi" untuk menggerakkan konveyer tersebut.');
         }
       }
       isOrbiting = false;
@@ -2777,7 +2778,12 @@
     if (state.simRunning) {
       state.simTime += 0.03;
       const deltaMap = {}; // partId -> { dx, dy, dz, drx, dry, drz }
-      // 1. Primary motions (legacy roles + universal simMotion on ANY part!)
+      // Build per-unit independent simulation plan (every Karakuri & every Conveyor unit is 100% isolated!)
+      const simPlan = buildIndependentSimPlan();
+      const cycK = (state.simTime * 0.16) % 1;
+      const pFracK = cycK < 0.55 ? (cycK / 0.55) : (cycK < 0.72 ? 1 : (cycK < 0.94 ? 1 - ((cycK - 0.72) / 0.22) : 0));
+
+      // 1. Primary motions (universal simMotion + strictly isolated per-unit Karakuri & Conveyor roles!)
       state.parts.forEach(p => {
         if (!p.mesh) return;
         let dx = 0, dy = 0, dz = 0, drx = 0, dry = 0, drz = 0;
@@ -2794,100 +2800,49 @@
           else if (p.simMotion === 'slide_z') dz = sVal * amp;
           else if (p.simMotion === 'pivot_z') drz = sVal * 0.45;
         } else if (p.simRole === 'roller_spin') {
-          const conn = detectKarakuriConveyorConnection();
-          const krkBoxes = findBoxesOnAllKarakuris();
-          const directConvBoxes = findBoxesDirectlyOnConveyor();
-          const cyc = (state.simTime * 0.16) % 1;
-          const handoffActive = conn.connected && krkBoxes.length > 0 && cyc >= 0.48 && cyc <= 0.95;
-          const directActive = directConvBoxes.length > 0;
-          // Roller Conveyor moves ONLY when a box is actively moving forward on it!
-          if (handoffActive) {
-            drz = -state.simTime * 3.6 * conn.dirSign;
-          } else if (directActive) {
-            drz = -state.simTime * 3.2;
-          }
+          // Spin ONLY if THIS SPECIFIC Conveyor unit has box(es) on it!
+          const unitId = simPlan.rollerToUnitId.get(p.id);
+          const hasBoxOnThisConv = unitId ? (simPlan.conveyorActiveUnitIds.has(unitId)) : false;
+          if (hasBoxOnThisConv) drz = -state.simTime * 3.4;
         } else if (p.simRole === 'karakuri_roller') {
-          const hasKrkBox = findBoxesOnAllKarakuris().length > 0;
-          const cyc = (state.simTime * 0.16) % 1;
-          if (hasKrkBox && cyc <= 0.56) drz = -state.simTime * 3.2;
+          // Spin ONLY if THIS SPECIFIC Karakuri unit has box(es) on it!
+          const kId = getKarakuriUnitId(p);
+          if (simPlan.karakuriActiveUnitIds.has(kId) && cycK <= 0.58) drz = -state.simTime * 3.2;
         } else if (p.simRole === 'karakuri_weight') {
-          const hasKrkBox = findBoxesOnAllKarakuris().length > 0;
-          if (hasKrkBox) {
-            const cyc = (state.simTime * 0.16) % 1;
-            const kF = cyc < 0.50 ? (cyc / 0.50) : (cyc < 0.64 ? 1 : (cyc < 0.90 ? 1 - ((cyc - 0.64) / 0.26) : 0));
-            dy = kF * 135;
-          }
+          const kId = getKarakuriUnitId(p);
+          if (simPlan.karakuriActiveUnitIds.has(kId)) dy = pFracK * 135;
         } else if (p.simRole === 'karakuri_weight_up') {
-          const hasKrkBox = findBoxesOnAllKarakuris().length > 0;
-          if (hasKrkBox) {
-            const cyc = (state.simTime * 0.16) % 1;
-            const kF = cyc < 0.50 ? (cyc / 0.50) : (cyc < 0.64 ? 1 : (cyc < 0.90 ? 1 - ((cyc - 0.64) / 0.26) : 0));
-            dy = -kF * 165;
-          }
+          const kId = getKarakuriUnitId(p);
+          if (simPlan.karakuriActiveUnitIds.has(kId)) dy = -pFracK * 165;
         } else if (p.simRole === 'karakuri_lever') {
-          const hasKrkBox = findBoxesOnAllKarakuris().length > 0;
-          if (hasKrkBox) {
-            const cyc = (state.simTime * 0.16) % 1;
-            const kF = cyc < 0.50 ? (cyc / 0.50) : (cyc < 0.64 ? 1 : (cyc < 0.90 ? 1 - ((cyc - 0.64) / 0.26) : 0));
-            drz = -kF * 0.20;
-          }
+          const kId = getKarakuriUnitId(p);
+          if (simPlan.karakuriActiveUnitIds.has(kId)) drz = -pFracK * 0.20;
         } else if (p.simRole === 'karakuri_lever_up') {
-          const hasKrkBox = findBoxesOnAllKarakuris().length > 0;
-          if (hasKrkBox) {
-            const cyc = (state.simTime * 0.16) % 1;
-            const kF = cyc < 0.50 ? (cyc / 0.50) : (cyc < 0.64 ? 1 : (cyc < 0.90 ? 1 - ((cyc - 0.64) / 0.26) : 0));
-            drz = kF * 0.22;
-          }
+          const kId = getKarakuriUnitId(p);
+          if (simPlan.karakuriActiveUnitIds.has(kId)) drz = pFracK * 0.22;
         } else if (p.simRole === 'karakuri_sensor') {
-          const hasKrkBox = findBoxesOnAllKarakuris().length > 0;
-          const cyc = (state.simTime * 0.16) % 1;
-          const conn = detectKarakuriConveyorConnection();
-          const triggered = hasKrkBox && cyc >= 0.46 && cyc <= 0.72;
+          const kId = getKarakuriUnitId(p);
+          const active = simPlan.karakuriActiveUnitIds.has(kId);
+          const triggered = active && cycK >= 0.48 && cycK <= 0.74;
           const led = p.mesh.getObjectByName('sensor_led');
           const beam = p.mesh.getObjectByName('sensor_beam');
           if (led && led.material) {
-            const hex = triggered ? (conn.connected ? 0x22c55e : 0x38bdf8) : 0xf59e0b;
+            const hex = triggered ? 0x22c55e : 0xf59e0b;
             led.material.color.setHex(hex);
             led.material.emissive.setHex(hex);
             led.material.emissiveIntensity = triggered ? 1.8 : 0.35;
           }
           if (beam && beam.material) {
-            beam.material.color.setHex(conn.connected ? 0x22c55e : 0xf59e0b);
+            beam.material.color.setHex(triggered ? 0x22c55e : 0xf59e0b);
             beam.material.opacity = triggered ? 0.85 : 0.18;
           }
         } else if (p.simRole === 'karakuri_pusher' && p.simMeta) {
-          // Yellow Pallet Pusher moves ONLY when a Box/Kotak is placed on top of it!
-          const sm = p.simMeta;
-          const attached = findBoxesOnKarakuri(p);
-          const conn = detectKarakuriConveyorConnection(p);
-          const hudSim = document.getElementById('hud-sim-sensor');
-          const dirLbl = sm.mode === 'up' ? 'Bawah → Atas' : 'Atas → Bawah';
-
-          if (attached.length > 0) {
-            const cyc = (state.simTime * 0.16) % 1;
-            const pFrac = cyc < 0.50 ? (cyc / 0.50) : (cyc < 0.64 ? 1 : (cyc < 0.90 ? 1 - ((cyc - 0.64) / 0.26) : 0));
-            dx = pFrac * sm.endRelX;
-            dy = pFrac * sm.endRelY;
+          // Yellow Pallet Pusher moves ONLY if THIS SPECIFIC Karakuri unit has box(es) on it!
+          const kId = getKarakuriUnitId(p);
+          if (simPlan.karakuriActiveUnitIds.has(kId)) {
+            dx = pFracK * p.simMeta.endRelX;
+            dy = pFracK * p.simMeta.endRelY;
             dz = 0;
-            if (hudSim) {
-              hudSim.classList.remove('hidden');
-              if (cyc < 0.50) {
-                hudSim.textContent = `Palet Pendorong Kuning aktif membawa ${attached.length} box (${dirLbl}, ${Math.abs(sm.slopeDeg)}°)`;
-              } else if (conn.connected && cyc < 0.94) {
-                hudSim.textContent = `Terkonek Langsung ✓ → Box maju & Konveyer Roller berputar mengalirkan ${attached.length} box!`;
-              } else if (!conn.connected && cyc < 0.92) {
-                hudSim.textContent = `Box sampai di Sensor Output — Geser Karakuri menempel ke Roller Conveyor agar langsung maju!`;
-              } else {
-                hudSim.textContent = `Palet Pendorong Kuning kembali ke posisi awal (${dirLbl})`;
-              }
-            }
-          } else {
-            // Standby (diam) until user places a box on top of the yellow pallet!
-            dx = 0; dy = 0; dz = 0;
-            if (hudSim) {
-              hudSim.classList.remove('hidden');
-              hudSim.textContent = `Siaga (${dirLbl}) — Letakkan Box/Kotak di atas Pendorong Palet Kuning agar bergerak!`;
-            }
           }
         } else if (p.simRole === 'karakuri_bin') {
           dx = sVal * 230; dy = -sVal * 28;
@@ -2896,98 +2851,103 @@
         deltaMap[p.id] = { dx, dy, dz, drx, dry, drz };
       });
 
-      // 1B. Dynamic Physics Coupling: Boxes placed on the Yellow Pallet Pusher ride smoothly & flow straight onto connected Roller Conveyor!
-      const cycK = (state.simTime * 0.16) % 1;
-      const pFracK = cycK < 0.50 ? (cycK / 0.50) : (cycK < 0.64 ? 1 : (cycK < 0.90 ? 1 - ((cycK - 0.64) / 0.26) : 0));
-      const handledBoxIds = new Set();
-      state.parts.filter(kp => kp.visible && kp.simRole === 'karakuri_pusher' && kp.simMeta).forEach(pusher => {
+      // 1B. Move boxes on EACH Karakuri unit independently — strictly within its own track & ZERO overlap (anti tumpang tindih)!
+      simPlan.karakuriEntries.forEach(({ pusher, boxes }) => {
+        if (!boxes.length) return;
         const sm = pusher.simMeta;
-        const conn = detectKarakuriConveyorConnection(pusher);
-        const boxesOnTrack = findBoxesOnKarakuri(pusher);
-        if (!boxesOnTrack.length) return;
-
         const slopeRad = THREE.MathUtils.degToRad(sm.slopeDeg || -8);
-        const curPalletX = pusher.x + pFracK * sm.endRelX;
-        const curPalletY = pusher.y + pFracK * sm.endRelY;
+        const trackStartX = pusher.x + sm.trackStartRelX;
+        const trackEndX = pusher.x + sm.trackEndRelX;
+        const rollerBaseY = pusher.y + sm.rollerTopRelY;
         const palletTopOffset = sm.palletTopRelY !== undefined ? sm.palletTopRelY : 12;
-        const endPalletX = pusher.x + sm.endRelX;
-        const endPalletY = pusher.y + sm.endRelY;
+        const moveDx = pFracK * sm.endRelX;
 
-        boxesOnTrack.forEach(b => {
-          handledBoxIds.add(b.id);
+        // Sort boxes front-to-back (highest X first) so trailing boxes NEVER overlap leading boxes!
+        const sorted = [...boxes].sort((a, b) => b.x - a.x);
+        let prevBackEdgeX = Infinity;
+
+        sorted.forEach(b => {
+          const bw = b.w || 200;
           const bh = b.h || 120;
           const baseRad = THREE.MathUtils.degToRad(b.rz || 0);
-          let tx = b.x, ty = b.y, tz = b.z, trz = baseRad;
-          const endBoxX = endPalletX;
-          const endBoxY = endPalletY + palletTopOffset + (bh / 2) + 2;
+          const maxAllowedX = trackEndX - (bw / 2) - 10;
+          const minAllowedX = trackStartX + (bw / 2) + 10;
 
-          if (cycK < 0.50) {
-            // Box rides directly ON TOP of the moving Yellow Pallet Pusher matching the exact slope!
-            tx = curPalletX;
-            ty = curPalletY + palletTopOffset + (bh / 2) + 2;
-            tz = pusher.z;
-            trz = slopeRad;
-          } else if (conn.connected && cycK < 0.58) {
-            // Connected: smoothly hands off straight forward onto the Roller Conveyor entry!
-            const f = (cycK - 0.50) / 0.08;
-            tx = THREE.MathUtils.lerp(endBoxX, conn.entryX, f);
-            ty = THREE.MathUtils.lerp(endBoxY, conn.rollerTopY + bh / 2 + 4, f);
-            tz = THREE.MathUtils.lerp(pusher.z, conn.centerZ, f);
-            trz = THREE.MathUtils.lerp(slopeRad, 0, f);
-          } else if (conn.connected && cycK < 0.94) {
-            // Connected: moves straight forward along the spinning Roller Conveyor!
-            const f = (cycK - 0.58) / 0.36;
-            tx = THREE.MathUtils.lerp(conn.entryX, conn.exitX, f);
-            ty = conn.rollerTopY + bh / 2 + 4;
-            tz = conn.centerZ;
-            trz = 0;
-          } else if (!conn.connected && cycK < 0.92) {
-            // Disconnected: stops at output Sensor Box
-            tx = endBoxX;
-            ty = endBoxY;
-            tz = pusher.z;
-            trz = slopeRad;
-          } else {
-            tx = b.x; ty = b.y; tz = b.z; trz = baseRad;
+          let tx = Math.min(maxAllowedX, Math.max(minAllowedX, b.x + moveDx));
+          // Anti-overlap clamp against the box in front of it
+          if (prevBackEdgeX !== Infinity) {
+            const maxNoOverlapX = prevBackEdgeX - (bw / 2) - 24;
+            tx = Math.min(tx, maxNoOverlapX);
           }
+          tx = Math.max(minAllowedX, tx);
+          prevBackEdgeX = tx - (bw / 2);
+
+          const tTrack = Math.max(0, Math.min(1, (tx - trackStartX) / Math.max(1, sm.trackLen)));
+          const ty = rollerBaseY + tTrack * (sm.outH - sm.inH) + palletTopOffset + (bh / 2) + 2;
 
           deltaMap[b.id] = {
             dx: tx - b.x,
             dy: ty - b.y,
-            dz: tz - b.z,
+            dz: 0,
             drx: 0,
             dry: 0,
-            drz: trz - baseRad
+            drz: slopeRad - baseRad
           };
         });
       });
 
-      // 1C. Standalone Roller Conveyor Box Coupling: Any box placed directly on a Roller Conveyor moves forward & spins rollers!
-      const directBoxes = findBoxesDirectlyOnConveyor(handledBoxIds);
-      if (directBoxes.length > 0) {
-        const cInfo = getConveyorBoundsInfo();
-        if (cInfo) {
-          const cF = (state.simTime * 0.20) % 1;
-          directBoxes.forEach(b => {
-            const bw = b.w || 200;
-            const bh = b.h || 120;
-            const startX = Math.max(cInfo.minX + bw / 2, b.x);
-            const endX = Math.max(startX + 120, cInfo.maxX - bw / 2 - 40);
-            const tx = THREE.MathUtils.lerp(startX, endX, cF);
-            const ty = cInfo.maxY + bh / 2 + 4;
-            deltaMap[b.id] = {
-              dx: tx - b.x,
-              dy: ty - b.y,
-              dz: cInfo.centerZ - b.z,
-              drx: 0,
-              dry: 0,
-              drz: 0
-            };
-          });
-          const hudSim = document.getElementById('hud-sim-sensor');
-          if (hudSim && !findBoxesOnAllKarakuris().length) {
-            hudSim.classList.remove('hidden');
-            hudSim.textContent = `Konveyer Roller aktif — ${directBoxes.length} box bergerak maju di atas roller!`;
+      // 1C. Move boxes on EACH Roller Conveyor unit independently — strictly within its own exact span & ZERO overlap!
+      const cPhase = (state.simTime * 0.18) % 1;
+      simPlan.conveyorEntries.forEach(({ unit, boxes }) => {
+        if (!boxes.length) return;
+        // Sort boxes front-to-back (highest X first) to enforce strict non-overlapping queue spacing!
+        const sorted = [...boxes].sort((a, b) => b.x - a.x);
+        let prevBackEdgeX = Infinity;
+
+        sorted.forEach(b => {
+          const bw = b.w || 200;
+          const bh = b.h || 120;
+          const minX = unit.minX + (bw / 2) + 12;
+          const maxX = Math.max(minX, unit.maxX - (bw / 2) - 18);
+          const startX = Math.min(maxX, Math.max(minX, b.x));
+          // Smooth travel strictly from box's placed X toward THIS conveyor's own end (never crossing to another conveyor!)
+          const travelSpan = Math.max(0, maxX - startX);
+          const frac = cPhase < 0.78 ? (cPhase / 0.78) : (cPhase < 0.90 ? 1 : 0);
+          let tx = startX + travelSpan * frac;
+
+          // Anti-overlap clamp: never collide or overlap with the box in front
+          if (prevBackEdgeX !== Infinity) {
+            const maxNoOverlapX = prevBackEdgeX - (bw / 2) - 24;
+            tx = Math.min(tx, maxNoOverlapX);
+          }
+          tx = Math.max(minX, tx);
+          prevBackEdgeX = tx - (bw / 2);
+
+          const ty = unit.maxY + (bh / 2) + 3;
+          deltaMap[b.id] = {
+            dx: tx - b.x,
+            dy: ty - b.y,
+            dz: 0,
+            drx: 0,
+            dry: 0,
+            drz: 0
+          };
+        });
+      });
+
+      // 1D. Update clean independent HUD status badge
+      const hudSim = document.getElementById('hud-sim-sensor');
+      if (hudSim) {
+        const kActive = simPlan.karakuriActiveUnitIds.size;
+        const cActive = simPlan.conveyorActiveUnitIds.size;
+        const kTotal = simPlan.karakuriEntries.length;
+        const cTotal = simPlan.conveyorEntries.length;
+        if (kTotal > 0 || cTotal > 0) {
+          hudSim.classList.remove('hidden');
+          if (kActive === 0 && cActive === 0) {
+            hudSim.textContent = 'Siaga — Letakkan Box di atas Karakuri atau Konveyer Roller untuk menggerakkan unit tersebut secara mandiri.';
+          } else {
+            hudSim.textContent = `Simulasi Mandiri Aktif: ${kActive}/${kTotal} Karakuri & ${cActive}/${cTotal} Konveyer Roller bergerak sesuai box masing-masing (anti tumpang tindih).`;
           }
         }
       }
@@ -3118,7 +3078,8 @@
       });
     }
 
-    // 3. Individual Detailed Rollers (Tube + Shaft + End Caps)
+    // 3. Individual Detailed Rollers (Tube + Shaft + End Caps) — each conveyor has its own unique convUnitId!
+    const convUnitId = 'conv_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
     const count = Math.max(4, Math.min(28, Math.floor((L - 100) / pitch)));
     const startX = -((count - 1) * pitch) / 2;
     for (let i = 0; i < count; i++) {
@@ -3128,7 +3089,8 @@
         group: 'Conveyor Roller', category: 'Komponen Mekanik',
         kind: 'roller', layerId: 'layer_mech', materialId: 'galvanized',
         w: rollerD, h: rollerD, d: W - frameW, thick: 2,
-        x: rx, y: H - rollerD / 2, z: 0, explodeDir: [0, 1.1, 0], simRole: 'roller_spin'
+        x: rx, y: H - rollerD / 2, z: 0, explodeDir: [0, 1.1, 0], simRole: 'roller_spin',
+        simMeta: { convUnitId }
       });
     }
 
@@ -3479,130 +3441,152 @@
     shiftNewlyAddedParts(startIdx, offsetX);
     refreshAllUI();
     focusSelectedOrAll(true);
-    const conn = detectKarakuriConveyorConnection();
-    toast(conn.connected
-      ? `Karakuri (${modeLabel}) dengan Pendorong Kuning ditambahkan & TERSAMBUNG ke Roller Conveyor! Taruh Box di atasnya lalu klik Simulasi.`
-      : `Karakuri (${modeLabel}) dengan Pendorong Kuning ditambahkan (tanpa palet & box bawaan). Taruh Box/Kotak di atasnya agar ikut terdorong!`);
+    toast(`Karakuri (${modeLabel}) dengan Pendorong Palet Kuning ditambahkan. Bergerak mandiri hanya saat Box diletakkan di atasnya!`);
     logCmd(`Membuat Karakuri ${modeLabel} + Pendorong Tipis Kuning (${slopeDeg}°)`);
   }
 
-  // Detects any user-placed Box / Kotak resting on top of a Karakuri track so the Thin Yellow Pusher pushes it!
-  function findBoxesOnKarakuri(pusher) {
-    if (!pusher || !pusher.simMeta) return [];
-    const sm = pusher.simMeta;
-    const trackStartX = pusher.x + sm.trackStartRelX;
-    const trackEndX = pusher.x + sm.trackEndRelX;
-    const rollerBaseY = pusher.y + sm.rollerTopRelY;
-    const halfZ = (sm.trackWidth / 2) + 220;
-
-    return state.parts.filter(b => {
-      if (!b.visible || !b.mesh || b.id === pusher.id) return false;
-      if (pusher.combinedId && b.combinedId === pusher.combinedId) return false;
-      if (b.group === 'Karakuri' || String(b.simRole || '').startsWith('karakuri_') || b.simRole === 'roller_spin') return false;
-      const isBoxShape = (
-        b.kind === 'box' ||
-        b.kind === 'ind_box' ||
-        b.kind === 'pallet' ||
-        /box|kotak|kardus|peti|kontainer|balok|cube|crate/i.test(b.name || '')
-      );
-      if (!isBoxShape) return false;
-      if (b.x < trackStartX - 180 || b.x > trackEndX + 180) return false;
-      if (Math.abs(b.z - pusher.z) > halfZ) return false;
-      const t = Math.max(0, Math.min(1, (b.x - trackStartX) / Math.max(1, sm.trackLen)));
-      const surfaceY = rollerBaseY + t * (sm.outH - sm.inH);
-      const boxBottomY = b.y - (b.h || 100) / 2;
-      return boxBottomY >= surfaceY - 150 && boxBottomY <= surfaceY + 360;
-    });
+  function isMovableBoxPart(b) {
+    if (!b || !b.visible || !b.mesh) return false;
+    if (b.group === 'Karakuri' || String(b.simRole || '').startsWith('karakuri_') || b.simRole === 'roller_spin') return false;
+    return (
+      b.kind === 'box' ||
+      b.kind === 'ind_box' ||
+      b.kind === 'pallet' ||
+      /box|kotak|kardus|peti|kontainer|balok|cube|crate/i.test(b.name || '')
+    );
   }
 
-  function findBoxesOnAllKarakuris() {
-    const out = [];
-    state.parts.filter(p => p.visible && p.simRole === 'karakuri_pusher' && p.simMeta).forEach(pusher => {
-      findBoxesOnKarakuri(pusher).forEach(box => out.push({ pusher, box }));
-    });
-    return out;
+  function getKarakuriUnitId(p) {
+    if (!p) return 'krk_default';
+    return p.combinedId || (p.simMeta && p.simMeta.krkUnitId) || p.id;
   }
 
-  function getConveyorBoundsInfo() {
-    const convRollers = state.parts.filter(p => p.visible && p.mesh && p.simRole === 'roller_spin');
-    if (!convRollers.length) return null;
-    const cBox = new THREE.Box3();
-    convRollers.forEach(r => cBox.expandByObject(r.mesh));
-    if (cBox.isEmpty()) return null;
+  // Splits all Roller Conveyor rollers into STRICTLY SEPARATE units — adjacent conveyors NEVER merge!
+  function getConveyorUnits() {
+    const rollers = state.parts.filter(p => p.visible && p.mesh && p.simRole === 'roller_spin');
+    if (!rollers.length) return [];
+
+    const unitMap = new Map();
+    const ungrouped = [];
+
+    rollers.forEach(r => {
+      const uid = (r.simMeta && r.simMeta.convUnitId) || r.combinedId || null;
+      if (uid) {
+        if (!unitMap.has(uid)) unitMap.set(uid, []);
+        unitMap.get(uid).push(r);
+      } else {
+        ungrouped.push(r);
+      }
+    });
+
+    // For legacy saved conveyors without convUnitId/combinedId: cluster ONLY rollers spaced within single-conveyor pitch (<= 175mm X, <= 45mm Z, <= 30mm Y)
+    if (ungrouped.length) {
+      const visited = new Set();
+      let clusterIdx = 0;
+      ungrouped.forEach(seed => {
+        if (visited.has(seed.id)) return;
+        const cluster = [];
+        const queue = [seed];
+        visited.add(seed.id);
+        while (queue.length) {
+          const cur = queue.shift();
+          cluster.push(cur);
+          ungrouped.forEach(cand => {
+            if (visited.has(cand.id)) return;
+            if (Math.abs(cand.x - cur.x) <= 175 && Math.abs(cand.z - cur.z) <= 45 && Math.abs(cand.y - cur.y) <= 30) {
+              visited.add(cand.id);
+              queue.push(cand);
+            }
+          });
+        }
+        unitMap.set('conv_legacy_' + (++clusterIdx), cluster);
+      });
+    }
+
+    const units = [];
+    unitMap.forEach((rList, uid) => {
+      const cBox = new THREE.Box3();
+      rList.forEach(r => cBox.expandByObject(r.mesh));
+      if (cBox.isEmpty()) return;
+      units.push({
+        id: uid,
+        rollers: rList,
+        minX: cBox.min.x,
+        maxX: cBox.max.x,
+        maxY: cBox.max.y,
+        minZ: cBox.min.z,
+        maxZ: cBox.max.z,
+        centerZ: (cBox.min.z + cBox.max.z) / 2
+      });
+    });
+    return units;
+  }
+
+  // Builds a conflict-free, per-unit simulation plan:
+  // - Each box is claimed by AT MOST ONE unit (its closest matching Karakuri OR Conveyor)
+  // - Adjacent Conveyors and Karakuris NEVER merge and NEVER trigger each other!
+  function buildIndependentSimPlan() {
+    const pushers = state.parts.filter(p => p.visible && p.mesh && p.simRole === 'karakuri_pusher' && p.simMeta);
+    const convUnits = getConveyorUnits();
+    const rollerToUnitId = new Map();
+    convUnits.forEach(u => u.rollers.forEach(r => rollerToUnitId.set(r.id, u.id)));
+
+    const claimedBoxIds = new Set();
+    const karakuriBoxIds = new Set();
+    const conveyorBoxIds = new Set();
+    const karakuriActiveUnitIds = new Set();
+    const conveyorActiveUnitIds = new Set();
+
+    const karakuriEntries = pushers.map(pusher => {
+      const sm = pusher.simMeta;
+      const kId = getKarakuriUnitId(pusher);
+      const trackStartX = pusher.x + sm.trackStartRelX;
+      const trackEndX = pusher.x + sm.trackEndRelX;
+      const rollerBaseY = pusher.y + sm.rollerTopRelY;
+      const halfZ = (sm.trackWidth / 2) + 45;
+
+      const boxes = state.parts.filter(b => {
+        if (!isMovableBoxPart(b) || claimedBoxIds.has(b.id)) return false;
+        if (pusher.combinedId && b.combinedId === pusher.combinedId) return false;
+        if (b.x < trackStartX - 30 || b.x > trackEndX + 30) return false;
+        if (Math.abs(b.z - pusher.z) > halfZ) return false;
+        const t = Math.max(0, Math.min(1, (b.x - trackStartX) / Math.max(1, sm.trackLen)));
+        const surfaceY = rollerBaseY + t * (sm.outH - sm.inH);
+        const boxBottomY = b.y - (b.h || 100) / 2;
+        return boxBottomY >= surfaceY - 80 && boxBottomY <= surfaceY + 240;
+      });
+      boxes.forEach(b => { claimedBoxIds.add(b.id); karakuriBoxIds.add(b.id); });
+      if (boxes.length) karakuriActiveUnitIds.add(kId);
+      return { pusher, kId, boxes };
+    });
+
+    const conveyorEntries = convUnits.map(unit => {
+      const halfZ = ((unit.maxZ - unit.minZ) / 2) + 35;
+      const boxes = state.parts.filter(b => {
+        if (!isMovableBoxPart(b) || claimedBoxIds.has(b.id)) return false;
+        if (b.x < unit.minX - 20 || b.x > unit.maxX + 20) return false;
+        if (Math.abs(b.z - unit.centerZ) > halfZ) return false;
+        const boxBottomY = b.y - (b.h || 100) / 2;
+        return boxBottomY >= unit.maxY - 80 && boxBottomY <= unit.maxY + 220;
+      });
+      boxes.forEach(b => { claimedBoxIds.add(b.id); conveyorBoxIds.add(b.id); });
+      if (boxes.length) conveyorActiveUnitIds.add(unit.id);
+      return { unit, boxes };
+    });
+
     return {
-      minX: cBox.min.x,
-      maxX: cBox.max.x,
-      maxY: cBox.max.y,
-      minZ: cBox.min.z,
-      maxZ: cBox.max.z,
-      centerZ: (cBox.min.z + cBox.max.z) / 2
+      karakuriEntries,
+      conveyorEntries,
+      rollerToUnitId,
+      karakuriActiveUnitIds,
+      conveyorActiveUnitIds,
+      karakuriBoxIds,
+      conveyorBoxIds
     };
   }
 
-  function findBoxesDirectlyOnConveyor(excludeIds) {
-    const cInfo = getConveyorBoundsInfo();
-    if (!cInfo) return [];
-    const halfZ = ((cInfo.maxZ - cInfo.minZ) / 2) + 180;
-    return state.parts.filter(b => {
-      if (!b.visible || !b.mesh) return false;
-      if (excludeIds && excludeIds.has(b.id)) return false;
-      if (b.group === 'Karakuri' || String(b.simRole || '').startsWith('karakuri_') || b.simRole === 'roller_spin') return false;
-      const isBoxShape = (
-        b.kind === 'box' ||
-        b.kind === 'ind_box' ||
-        b.kind === 'pallet' ||
-        /box|kotak|kardus|peti|kontainer|balok|cube|crate/i.test(b.name || '')
-      );
-      if (!isBoxShape) return false;
-      if (b.x < cInfo.minX - 120 || b.x > cInfo.maxX + 120) return false;
-      if (Math.abs(b.z - cInfo.centerZ) > halfZ) return false;
-      const boxBottomY = b.y - (b.h || 100) / 2;
-      return boxBottomY >= cInfo.maxY - 120 && boxBottomY <= cInfo.maxY + 260;
-    });
-  }
-
-  // Dynamic proximity detector: checks if a Karakuri output touches/connects to any Roller Conveyor in the workspace!
-  function detectKarakuriConveyorConnection(specificPusher) {
-    const kRef = specificPusher || state.parts.find(p => (p.simRole === 'karakuri_pusher' || p.simRole === 'karakuri_flow_box') && p.simMeta);
-    if (!kRef) return { connected: false };
-    const sm = kRef.simMeta;
-    const kOutX = kRef.x + (sm.trackEndRelX !== undefined ? sm.trackEndRelX : sm.endRelX);
-    const kOutSurfaceY = (sm.rollerTopRelY !== undefined)
-      ? (kRef.y + sm.rollerTopRelY + (sm.outH - sm.inH))
-      : (kRef.y + sm.endRelY - kRef.h / 2);
-    const kOutZ = kRef.z;
-
-    // Find all Roller Conveyor rollers (independent of Karakuri)
-    const convRollers = state.parts.filter(p => p.visible && p.mesh && p.simRole === 'roller_spin');
-    if (!convRollers.length) return { connected: false, kRef };
-
-    const cBox = new THREE.Box3();
-    convRollers.forEach(r => cBox.expandByObject(r.mesh));
-    if (cBox.isEmpty()) return { connected: false, kRef };
-
-    const cCenterZ = (cBox.min.z + cBox.max.z) / 2;
-    const distLeftEnd = Math.abs(kOutX - cBox.min.x);
-    const distRightEnd = Math.abs(kOutX - cBox.max.x);
-    const distZ = Math.abs(kOutZ - cCenterZ);
-    const distY = Math.abs(kOutSurfaceY - cBox.max.y);
-
-    // Connected when Karakuri output is dragged near either end of Roller Conveyor!
-    const nearLeft = distLeftEnd <= 360;
-    const nearRight = distRightEnd <= 360;
-    if ((nearLeft || nearRight) && distZ <= 420 && distY <= 360) {
-      const fromLeft = distLeftEnd <= distRightEnd;
-      return {
-        connected: true,
-        kRef,
-        entryX: fromLeft ? cBox.min.x + 80 : cBox.max.x - 80,
-        exitX: fromLeft ? cBox.max.x - 140 : cBox.min.x + 140,
-        rollerTopY: cBox.max.y,
-        surfaceY: cBox.max.y + kRef.h / 2 + 4,
-        centerZ: cCenterZ,
-        dirSign: fromLeft ? 1 : -1
-      };
-    }
-    return { connected: false, kRef };
+  function detectKarakuriConveyorConnection() {
+    return { connected: false };
   }
 
   // E0. MULTI-MODEL INDUSTRIAL STORAGE RACK GENERATOR (4 MODEL RAK INDUSTRI + WARNA STANDAR RAL)
@@ -5237,7 +5221,7 @@
 
   function openKarakuriModal() {
     showModal('Generator Karakuri (Pendorong Palet Kuning Otomatis & Sensor Box)', `
-      <p class="text-[11px] text-cad-muted">Pendorong berbentuk <b>Palet Tipis Kuning</b> yang <b>hanya bergerak saat Box/Kotak diletakkan di atasnya</b>. Jika ujung Karakuri ditempelkan ke Roller Conveyor, box akan langsung maju dan Konveyer Roller otomatis berputar mengalirkan box!</p>
+      <p class="text-[11px] text-cad-muted">Pendorong berbentuk <b>Palet Tipis Kuning</b> yang <b>hanya bergerak saat Box/Kotak diletakkan di atasnya</b>. Setiap unit Karakuri dan Konveyer Roller bergerak secara <b>mandiri sesuai part masing-masing</b> tanpa menyatu atau tumpang tindih.</p>
       <div class="space-y-2">
         <div>
           <label class="text-[10px] text-cad-muted">Tipe Arah Karakuri</label>
