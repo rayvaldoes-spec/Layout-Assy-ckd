@@ -1,0 +1,18 @@
+{
+  "name": "IndusCAD 3D — Studio Rekayasa Industri",
+  "short_name": "IndusCAD 3D",
+  "description": "Aplikasi CAD 3D Industri berbahasa Indonesia dengan pemodelan parametrik, rakitan, simulasi antar part, dan Asisten AI.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#1e222a",
+  "theme_color": "#1e222a",
+  "orientation": "landscape",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
