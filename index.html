@@ -2780,13 +2780,25 @@
       const deltaMap = {}; // partId -> { dx, dy, dz, drx, dry, drz }
       // Build per-unit independent simulation plan (every Karakuri & every Conveyor unit is 100% isolated!)
       const simPlan = buildIndependentSimPlan();
-      const cycK = (state.simTime * 0.16) % 1;
-      const pFracK = cycK < 0.55 ? (cycK / 0.55) : (cycK < 0.72 ? 1 : (cycK < 0.94 ? 1 - ((cycK - 0.72) / 0.22) : 0));
+      const cycK = (state.simTime * 0.15) % 1;
+      // Smooth eased push/lift stroke (0..0.48 forward, 0.48..0.58 dwell/handoff, 0.58..0.88 smooth return, 0.88..1.0 dwell)
+      const easeIO = t => t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      const pFracK = cycK < 0.48
+        ? easeIO(cycK / 0.48)
+        : (cycK < 0.58 ? 1 : (cycK < 0.88 ? 1 - easeIO((cycK - 0.58) / 0.30) : 0));
 
-      // 1. Primary motions (universal simMotion + strictly isolated per-unit Karakuri & Conveyor roles!)
+      // Determine which SPECIFIC Conveyor units are receiving a box from a connected active Karakuri right now
+      const convHandoffDir = new Map();
+      simPlan.karakuriEntries.forEach(entry => {
+        if (entry.boxes.length > 0 && entry.connectedConv && cycK >= 0.46 && cycK <= 0.95) {
+          convHandoffDir.set(entry.connectedConv.unit.id, entry.connectedConv.dirSign);
+        }
+      });
+
+      // 1. Primary motions (universal simMotion + strictly per-unit Karakuri lever/weight/pulley/rope & Conveyor rollers!)
       state.parts.forEach(p => {
         if (!p.mesh) return;
-        let dx = 0, dy = 0, dz = 0, drx = 0, dry = 0, drz = 0;
+        let dx = 0, dy = 0, dz = 0, drx = 0, dry = 0, drz = 0, sx = 1, sy = 1, sz = 1;
         const spd = Number(p.simSpeed) || 1;
         const amp = Number(p.simAmp) || 160;
         const sVal = Math.sin(state.simTime * spd);
@@ -2800,30 +2812,57 @@
           else if (p.simMotion === 'slide_z') dz = sVal * amp;
           else if (p.simMotion === 'pivot_z') drz = sVal * 0.45;
         } else if (p.simRole === 'roller_spin') {
-          // Spin ONLY if THIS SPECIFIC Conveyor unit has box(es) on it!
+          // Spin ONLY if THIS SPECIFIC Conveyor unit has its own box OR is receiving a box from a connected Karakuri!
           const unitId = simPlan.rollerToUnitId.get(p.id);
-          const hasBoxOnThisConv = unitId ? (simPlan.conveyorActiveUnitIds.has(unitId)) : false;
-          if (hasBoxOnThisConv) drz = -state.simTime * 3.4;
+          if (unitId && convHandoffDir.has(unitId)) {
+            drz = -state.simTime * 3.8 * convHandoffDir.get(unitId);
+          } else if (unitId && simPlan.conveyorActiveUnitIds.has(unitId)) {
+            drz = -state.simTime * 3.4;
+          }
         } else if (p.simRole === 'karakuri_roller') {
-          // Spin ONLY if THIS SPECIFIC Karakuri unit has box(es) on it!
           const kId = getKarakuriUnitId(p);
-          if (simPlan.karakuriActiveUnitIds.has(kId) && cycK <= 0.58) drz = -state.simTime * 3.2;
+          if (simPlan.karakuriActiveUnitIds.has(kId) && cycK <= 0.54) drz = -state.simTime * 3.4;
         } else if (p.simRole === 'karakuri_weight') {
           const kId = getKarakuriUnitId(p);
-          if (simPlan.karakuriActiveUnitIds.has(kId)) dy = pFracK * 135;
+          if (simPlan.karakuriActiveUnitIds.has(kId)) dy = pFracK * 145;
         } else if (p.simRole === 'karakuri_weight_up') {
           const kId = getKarakuriUnitId(p);
           if (simPlan.karakuriActiveUnitIds.has(kId)) dy = -pFracK * 165;
         } else if (p.simRole === 'karakuri_lever') {
           const kId = getKarakuriUnitId(p);
-          if (simPlan.karakuriActiveUnitIds.has(kId)) drz = -pFracK * 0.20;
+          if (simPlan.karakuriActiveUnitIds.has(kId)) drz = -pFracK * 0.25;
         } else if (p.simRole === 'karakuri_lever_up') {
           const kId = getKarakuriUnitId(p);
-          if (simPlan.karakuriActiveUnitIds.has(kId)) drz = pFracK * 0.22;
+          if (simPlan.karakuriActiveUnitIds.has(kId)) drz = pFracK * 0.28;
+        } else if (p.simRole === 'karakuri_pulley' || p.simRole === 'karakuri_pulley_up') {
+          // Pulley rolls spin forward during push/lift and spin cleanly in reverse during return!
+          const kId = getKarakuriUnitId(p);
+          if (simPlan.karakuriActiveUnitIds.has(kId)) {
+            const dir = p.simRole === 'karakuri_pulley_up' ? -1 : 1;
+            drz = dir * pFracK * Math.PI * 3.2;
+          }
+        } else if (p.simRole === 'karakuri_rope_v' || p.simRole === 'karakuri_rope_v_up') {
+          // Vertical tension cable stays 100% welded to top pulley AND moving counterweight!
+          const kId = getKarakuriUnitId(p);
+          if (simPlan.karakuriActiveUnitIds.has(kId)) {
+            const baseLen = (p.simMeta && p.simMeta.baseLen) || p.h || 200;
+            const cwtDy = p.simRole === 'karakuri_rope_v_up' ? (-pFracK * 165) : (pFracK * 145);
+            const newLen = Math.max(24, baseLen - cwtDy);
+            sy = newLen / baseLen;
+            dy = cwtDy / 2;
+          }
+        } else if (p.simRole === 'karakuri_rope_h' || p.simRole === 'karakuri_rope_h_up') {
+          // Track pull cable moves tautly in sync with the lifting lever & pulley stroke
+          const kId = getKarakuriUnitId(p);
+          if (simPlan.karakuriActiveUnitIds.has(kId)) {
+            const dir = p.simRole === 'karakuri_rope_h_up' ? 1 : -1;
+            dx = dir * pFracK * 45;
+            dy = pFracK * 12;
+          }
         } else if (p.simRole === 'karakuri_sensor') {
           const kId = getKarakuriUnitId(p);
           const active = simPlan.karakuriActiveUnitIds.has(kId);
-          const triggered = active && cycK >= 0.48 && cycK <= 0.74;
+          const triggered = active && cycK >= 0.44 && cycK <= 0.70;
           const led = p.mesh.getObjectByName('sensor_led');
           const beam = p.mesh.getObjectByName('sensor_beam');
           if (led && led.material) {
@@ -2837,7 +2876,6 @@
             beam.material.opacity = triggered ? 0.85 : 0.18;
           }
         } else if (p.simRole === 'karakuri_pusher' && p.simMeta) {
-          // Yellow Pallet Pusher moves ONLY if THIS SPECIFIC Karakuri unit has box(es) on it!
           const kId = getKarakuriUnitId(p);
           if (simPlan.karakuriActiveUnitIds.has(kId)) {
             dx = pFracK * p.simMeta.endRelX;
@@ -2848,11 +2886,11 @@
           dx = sVal * 230; dy = -sVal * 28;
         }
 
-        deltaMap[p.id] = { dx, dy, dz, drx, dry, drz };
+        deltaMap[p.id] = { dx, dy, dz, drx, dry, drz, sx, sy, sz };
       });
 
-      // 1B. Move boxes on EACH Karakuri unit independently — strictly within its own track & ZERO overlap (anti tumpang tindih)!
-      simPlan.karakuriEntries.forEach(({ pusher, boxes }) => {
+      // 1B. Move boxes on EACH Karakuri unit — if THIS Karakuri is connected to a Conveyor, boxes seamlessly continue onto THAT Conveyor!
+      simPlan.karakuriEntries.forEach(({ pusher, boxes, connectedConv }) => {
         if (!boxes.length) return;
         const sm = pusher.simMeta;
         const slopeRad = THREE.MathUtils.degToRad(sm.slopeDeg || -8);
@@ -2860,47 +2898,91 @@
         const trackEndX = pusher.x + sm.trackEndRelX;
         const rollerBaseY = pusher.y + sm.rollerTopRelY;
         const palletTopOffset = sm.palletTopRelY !== undefined ? sm.palletTopRelY : 12;
-        const moveDx = pFracK * sm.endRelX;
+        const pushFrac = cycK < 0.48 ? easeIO(cycK / 0.48) : 1;
 
-        // Sort boxes front-to-back (highest X first) so trailing boxes NEVER overlap leading boxes!
+        // Sort front-to-back so trailing boxes NEVER overlap leading boxes!
         const sorted = [...boxes].sort((a, b) => b.x - a.x);
         let prevBackEdgeX = Infinity;
+        let prevConvEdgeX = Infinity;
 
-        sorted.forEach(b => {
+        sorted.forEach((b, idx) => {
           const bw = b.w || 200;
           const bh = b.h || 120;
           const baseRad = THREE.MathUtils.degToRad(b.rz || 0);
-          const maxAllowedX = trackEndX - (bw / 2) - 10;
-          const minAllowedX = trackStartX + (bw / 2) + 10;
+          const maxKrkX = trackEndX - (bw / 2) - 8;
+          const minKrkX = trackStartX + (bw / 2) + 8;
 
-          let tx = Math.min(maxAllowedX, Math.max(minAllowedX, b.x + moveDx));
-          // Anti-overlap clamp against the box in front of it
-          if (prevBackEdgeX !== Infinity) {
-            const maxNoOverlapX = prevBackEdgeX - (bw / 2) - 24;
-            tx = Math.min(tx, maxNoOverlapX);
+          let krkEndX = Math.min(maxKrkX, Math.max(minKrkX, b.x + sm.endRelX));
+          if (prevBackEdgeX !== Infinity) krkEndX = Math.min(krkEndX, prevBackEdgeX - (bw / 2) - 24);
+          krkEndX = Math.max(minKrkX, krkEndX);
+          prevBackEdgeX = krkEndX - (bw / 2);
+
+          const krkEndT = Math.max(0, Math.min(1, (krkEndX - trackStartX) / Math.max(1, sm.trackLen)));
+          const krkEndY = rollerBaseY + krkEndT * (sm.outH - sm.inH) + palletTopOffset + (bh / 2) + 2;
+
+          let tx = b.x, ty = b.y, tz = b.z, trz = baseRad;
+
+          if (cycK < 0.48) {
+            // Phase 1: Rides along Karakuri track pushed by Yellow Pallet + Lifting Lever/Counterweight/Rope
+            tx = THREE.MathUtils.lerp(b.x, krkEndX, pushFrac);
+            const tTrack = Math.max(0, Math.min(1, (tx - trackStartX) / Math.max(1, sm.trackLen)));
+            ty = rollerBaseY + tTrack * (sm.outH - sm.inH) + palletTopOffset + (bh / 2) + 2;
+            tz = b.z;
+            trz = slopeRad;
+          } else if (connectedConv && cycK < 0.56) {
+            // Phase 2 (CONNECTED): Smooth handoff from Karakuri output onto THIS connected Roller Conveyor!
+            const f = easeIO((cycK - 0.48) / 0.08);
+            const cUnit = connectedConv.unit;
+            const slotOffset = idx * (bw + 28) * connectedConv.dirSign;
+            const targetEntryX = connectedConv.entryX - slotOffset;
+            tx = THREE.MathUtils.lerp(krkEndX, targetEntryX, f);
+            ty = THREE.MathUtils.lerp(krkEndY, cUnit.maxY + (bh / 2) + 3, f);
+            tz = THREE.MathUtils.lerp(b.z, cUnit.centerZ, f);
+            trz = THREE.MathUtils.lerp(slopeRad, 0, f);
+          } else if (connectedConv && cycK < 0.94) {
+            // Phase 3 (CONNECTED): Continues moving forward along THIS connected Roller Conveyor (anti-overlap!)
+            const f = (cycK - 0.56) / 0.38;
+            const cUnit = connectedConv.unit;
+            const dir = connectedConv.dirSign;
+            const slotOffset = idx * (bw + 28) * dir;
+            let rawX = THREE.MathUtils.lerp(connectedConv.entryX, connectedConv.exitX, f) - slotOffset;
+            const cMin = cUnit.minX + (bw / 2) + 10;
+            const cMax = Math.max(cMin, cUnit.maxX - (bw / 2) - 14);
+            tx = Math.max(cMin, Math.min(cMax, rawX));
+            if (prevConvEdgeX !== Infinity) {
+              if (dir > 0) tx = Math.min(tx, prevConvEdgeX - (bw / 2) - 24);
+              else tx = Math.max(tx, prevConvEdgeX + (bw / 2) + 24);
+            }
+            prevConvEdgeX = dir > 0 ? (tx - bw / 2) : (tx + bw / 2);
+            ty = cUnit.maxY + (bh / 2) + 3;
+            tz = cUnit.centerZ;
+            trz = 0;
+          } else if (!connectedConv && cycK < 0.90) {
+            // Disconnected: rests cleanly at Karakuri output Sensor Box
+            tx = krkEndX;
+            ty = krkEndY;
+            tz = b.z;
+            trz = slopeRad;
+          } else {
+            tx = b.x; ty = b.y; tz = b.z; trz = baseRad;
           }
-          tx = Math.max(minAllowedX, tx);
-          prevBackEdgeX = tx - (bw / 2);
-
-          const tTrack = Math.max(0, Math.min(1, (tx - trackStartX) / Math.max(1, sm.trackLen)));
-          const ty = rollerBaseY + tTrack * (sm.outH - sm.inH) + palletTopOffset + (bh / 2) + 2;
 
           deltaMap[b.id] = {
             dx: tx - b.x,
             dy: ty - b.y,
-            dz: 0,
+            dz: tz - b.z,
             drx: 0,
             dry: 0,
-            drz: slopeRad - baseRad
+            drz: trz - baseRad,
+            sx: 1, sy: 1, sz: 1
           };
         });
       });
 
-      // 1C. Move boxes on EACH Roller Conveyor unit independently — strictly within its own exact span & ZERO overlap!
+      // 1C. Move boxes placed directly on EACH Roller Conveyor unit independently (strictly within its own span & anti-overlap!)
       const cPhase = (state.simTime * 0.18) % 1;
       simPlan.conveyorEntries.forEach(({ unit, boxes }) => {
         if (!boxes.length) return;
-        // Sort boxes front-to-back (highest X first) to enforce strict non-overlapping queue spacing!
         const sorted = [...boxes].sort((a, b) => b.x - a.x);
         let prevBackEdgeX = Infinity;
 
@@ -2910,15 +2992,12 @@
           const minX = unit.minX + (bw / 2) + 12;
           const maxX = Math.max(minX, unit.maxX - (bw / 2) - 18);
           const startX = Math.min(maxX, Math.max(minX, b.x));
-          // Smooth travel strictly from box's placed X toward THIS conveyor's own end (never crossing to another conveyor!)
           const travelSpan = Math.max(0, maxX - startX);
           const frac = cPhase < 0.78 ? (cPhase / 0.78) : (cPhase < 0.90 ? 1 : 0);
           let tx = startX + travelSpan * frac;
 
-          // Anti-overlap clamp: never collide or overlap with the box in front
           if (prevBackEdgeX !== Infinity) {
-            const maxNoOverlapX = prevBackEdgeX - (bw / 2) - 24;
-            tx = Math.min(tx, maxNoOverlapX);
+            tx = Math.min(tx, prevBackEdgeX - (bw / 2) - 24);
           }
           tx = Math.max(minX, tx);
           prevBackEdgeX = tx - (bw / 2);
@@ -2930,24 +3009,27 @@
             dz: 0,
             drx: 0,
             dry: 0,
-            drz: 0
+            drz: 0,
+            sx: 1, sy: 1, sz: 1
           };
         });
       });
 
-      // 1D. Update clean independent HUD status badge
+      // 1D. Clean HUD status badge showing per-unit Karakuri, Pulley/Rope & Connected Conveyor handoff status
       const hudSim = document.getElementById('hud-sim-sensor');
       if (hudSim) {
         const kActive = simPlan.karakuriActiveUnitIds.size;
-        const cActive = simPlan.conveyorActiveUnitIds.size;
+        const cActive = new Set([...simPlan.conveyorActiveUnitIds, ...convHandoffDir.keys()]).size;
         const kTotal = simPlan.karakuriEntries.length;
         const cTotal = simPlan.conveyorEntries.length;
         if (kTotal > 0 || cTotal > 0) {
           hudSim.classList.remove('hidden');
           if (kActive === 0 && cActive === 0) {
-            hudSim.textContent = 'Siaga — Letakkan Box di atas Karakuri atau Konveyer Roller untuk menggerakkan unit tersebut secara mandiri.';
+            hudSim.textContent = 'Siaga — Letakkan Box di atas Karakuri atau Konveyer Roller untuk mulai menggerakkan mekanisme.';
+          } else if (convHandoffDir.size > 0) {
+            hudSim.textContent = `Karakuri Terhubung ✓ — Tuas, Pemberat & Tali Roll aktif, Box lanjut mengalir di atas Konveyer Roller!`;
           } else {
-            hudSim.textContent = `Simulasi Mandiri Aktif: ${kActive}/${kTotal} Karakuri & ${cActive}/${cTotal} Konveyer Roller bergerak sesuai box masing-masing (anti tumpang tindih).`;
+            hudSim.textContent = `Simulasi Aktif: ${kActive}/${kTotal} Karakuri (Tuas+Pemberat+Tali) & ${cActive}/${cTotal} Konveyer Roller berjalan mandiri.`;
           }
         }
       }
@@ -2984,6 +3066,7 @@
           THREE.MathUtils.degToRad(p.ry) + d.dry,
           THREE.MathUtils.degToRad(p.rz) + d.drz
         );
+        p.mesh.scale.set(d.sx || 1, d.sy || 1, d.sz || 1);
       });
 
       // 4. Draw live glowing cyan mechanical link lines between connected parts
@@ -3393,11 +3476,48 @@
       kind: 'pillow_block', layerId: 'layer_mech', materialId: 'painted_blue',
       w: 140, h: 70, d: 40, thick: 25, x: 0, y: Math.max(185, midY - 225), z: 0, explodeDir: [0, -0.8, 0]
     });
+    const cwtX = mode === 'up' ? (kEndX - 180) : (kStartX + 180);
+    const cwtBaseY = mode === 'up' ? 430 : 310;
+    const cwtTopY = cwtBaseY + 90;
+    const trackYAtCwt = inH + ((cwtX - kStartX) / L) * (outH - inH);
+    const pulleyTopY = Math.max(cwtTopY + 120, trackYAtCwt - 65);
+    const ropeVLen = Math.max(90, pulleyTopY - cwtTopY);
+
     addPartInternal({
       name: `Pemberat Counterweight (${mode === 'up' ? 'Pengangkat Bawah→Atas' : 'Pengembali'})`, code: 'KRK-CWT-01', group: 'Karakuri', combinedId: krkGroupId, category: 'Mekanisme Karakuri',
       kind: 'box', layerId: 'layer_mech', materialId: 'painted_dark',
-      w: 160, h: 180, d: 200, thick: 20, x: mode === 'up' ? (kEndX - 180) : (kStartX + 180), y: mode === 'up' ? 420 : 320, z: 0, constraint: 'slider',
+      w: 160, h: 180, d: 200, thick: 20, x: cwtX, y: cwtBaseY, z: 0, constraint: 'slider',
       explodeDir: [-1.0, -0.5, 0], simRole: mode === 'up' ? 'karakuri_weight_up' : 'karakuri_weight'
+    });
+    // Pulley Roll Atas (di atas Counterweight) & Pulley Roll Pengarah (di tengah rangka)
+    addPartInternal({
+      name: 'Roll Tali Pulley Pemberat', code: 'KRK-PLY-01', group: 'Karakuri', combinedId: krkGroupId, category: 'Mekanisme Karakuri',
+      kind: 'pulley', layerId: 'layer_mech', materialId: 'ral_orange',
+      w: 84, h: 84, d: 34, thick: 12, x: cwtX, y: pulleyTopY, z: 0,
+      explodeDir: [0, 0.4, 0], simRole: mode === 'up' ? 'karakuri_pulley_up' : 'karakuri_pulley'
+    });
+    addPartInternal({
+      name: 'Roll Tali Pulley Pengarah', code: 'KRK-PLY-02', group: 'Karakuri', combinedId: krkGroupId, category: 'Mekanisme Karakuri',
+      kind: 'pulley', layerId: 'layer_mech', materialId: 'ral_orange',
+      w: 76, h: 76, d: 34, thick: 12, x: 0, y: midY - 72, z: 0,
+      explodeDir: [0, 0.3, 0], simRole: mode === 'up' ? 'karakuri_pulley_up' : 'karakuri_pulley'
+    });
+    // Tali Kabel Vertikal (tetap tersambung sempurna antara Pulley Atas & Pemberat saat naik-turun!)
+    addPartInternal({
+      name: 'Tali Roll Pemberat Naik-Turun', code: 'KRK-RPV-01', group: 'Karakuri', combinedId: krkGroupId, category: 'Mekanisme Karakuri',
+      kind: 'cylinder', layerId: 'layer_mech', materialId: 'ral_orange', color: '#f97316',
+      w: 12, h: ropeVLen, d: 12, thick: 12, x: cwtX, y: cwtTopY + ropeVLen / 2, z: 0,
+      explodeDir: [0, 0.2, 0], simRole: mode === 'up' ? 'karakuri_rope_v_up' : 'karakuri_rope_v',
+      simMeta: { baseLen: ropeVLen, krkUnitId: krkGroupId }
+    });
+    // Tali Kabel Penggerak Horizontal/Miring (menghubungkan Pulley Pengarah ke Tuas & Pendorong!)
+    const ropeHLen = Math.max(260, Math.abs(cwtX) + 120);
+    addPartInternal({
+      name: 'Tali Kabel Tarik Pendorong', code: 'KRK-RPH-01', group: 'Karakuri', combinedId: krkGroupId, category: 'Mekanisme Karakuri',
+      kind: 'cylinder', layerId: 'layer_mech', materialId: 'ral_orange', color: '#f97316',
+      w: 10, h: ropeHLen, d: 10, thick: 10, x: cwtX / 2, y: (pulleyTopY + (midY - 72)) / 2, z: 0, rz: 90 + trackAngleDeg,
+      explodeDir: [0, 0.5, 0], simRole: mode === 'up' ? 'karakuri_rope_h_up' : 'karakuri_rope_h',
+      simMeta: { baseLen: ropeHLen, krkUnitId: krkGroupId }
     });
 
     // 4. Box Sensor with Live LED at Karakuri Output (detects pushed box AND physical connection to Roller Conveyor!)
@@ -3557,7 +3677,28 @@
       });
       boxes.forEach(b => { claimedBoxIds.add(b.id); karakuriBoxIds.add(b.id); });
       if (boxes.length) karakuriActiveUnitIds.add(kId);
-      return { pusher, kId, boxes };
+      // Check if THIS specific Karakuri's output end is aligned right next to ONE specific Conveyor unit (without merging adjacent conveyors!)
+      const outSurfaceY = rollerBaseY + (sm.outH - sm.inH);
+      let connectedConv = null;
+      let bestDist = Infinity;
+      convUnits.forEach(u => {
+        const distL = Math.abs(trackEndX - u.minX);
+        const distR = Math.abs(trackEndX - u.maxX);
+        const minEndDist = Math.min(distL, distR);
+        const distZ = Math.abs(pusher.z - u.centerZ);
+        const distY = Math.abs(outSurfaceY - u.maxY);
+        if (minEndDist <= 280 && distZ <= 260 && distY <= 260 && minEndDist < bestDist) {
+          bestDist = minEndDist;
+          const fromLeft = distL <= distR;
+          connectedConv = {
+            unit: u,
+            dirSign: fromLeft ? 1 : -1,
+            entryX: fromLeft ? (u.minX + 90) : (u.maxX - 90),
+            exitX: fromLeft ? (u.maxX - 110) : (u.minX + 110)
+          };
+        }
+      });
+      return { pusher, kId, boxes, connectedConv };
     });
 
     const conveyorEntries = convUnits.map(unit => {
@@ -3608,12 +3749,78 @@
       heavy_pallet: 'Rak Pallet Heavy-Duty (Biru-Oranye)',
       flow_rack: 'Rak Flow Gravity FIFO (Hijau Industri)',
       cantilever: 'Rak Kantilever Pipa/Profil (Kuning-Anthracite)',
-      parts_bin: 'Rak Bin Sparepart 5P (Teal Workshop)'
+      parts_bin: 'Rak Bin Sparepart 5P (Teal Workshop)',
+      tray_rack: 'Rak Tray Persegi Panjang (Holo Berpasangan Adjustable)'
     };
     const rckTitle = typeNames[rackType] || typeNames.heavy_pallet;
     if (!state.parts.length) state.projectName = `${rckTitle} ${L}×${W}×${H} mm`;
 
-    if (rackType === 'cantilever') {
+    if (rackType === 'tray_rack') {
+      // MODEL 5: RAK TRAY PERSEGI PANJANG — Alas ditopang 2 holo berdekatan per pasang, ke samping 4 pasang (adjustable!)
+      const pairs = Math.max(2, Math.min(8, Number(cfg.pairs) || 4));
+      const bayWidth = (L - 120) / pairs;
+      const pairGap = Math.max(55, Math.min(bayWidth - 42, Number(cfg.pairGap) || 140));
+
+      // 4 Corner Upright Posts + Adjustable Leveling Feet
+      [[-L / 2 + 25, -W / 2 + 25], [L / 2 - 25, -W / 2 + 25], [-L / 2 + 25, W / 2 - 25], [L / 2 - 25, W / 2 - 25]].forEach(([px, pz], i) => {
+        addPartInternal({
+          name: `Tiang Rak Tray 0${i + 1}`, code: `TRY-PST-0${i + 1}`, group: 'Rak Tray', combinedId: rckGroupId, category: 'Struktur Rak',
+          kind: 'hollow_shs', layerId: 'layer_frame', materialId: 'ral_blue',
+          w: H - 60, h: 45, d: 45, thick: 2.5, x: px, y: 60 + (H - 60) / 2, z: pz, rz: 90,
+          explodeDir: [px > 0 ? 0.6 : -0.6, 0, pz > 0 ? 0.6 : -0.6]
+        });
+        addPartInternal({
+          name: `Kaki Adjuster Rak Tray 0${i + 1}`, code: `TRY-ADJ-0${i + 1}`, group: 'Rak Tray', combinedId: rckGroupId, category: 'Kaki Adjustable',
+          kind: 'level_foot', layerId: 'layer_fast', materialId: 'rubber',
+          w: 60, h: 65, d: 60, thick: 14, x: px, y: 32.5, z: pz,
+          explodeDir: [px > 0 ? 0.6 : -0.6, -1.2, pz > 0 ? 0.6 : -0.6]
+        });
+      });
+
+      // Tiers: Front/Back Frame Beams + Side Rails + N Pairs of Close-Set Hollow Tray Support Bars + Optional Rectangular Trays
+      for (let t = 0; t < tiers; t++) {
+        const sy = 210 + ((H - 340) / Math.max(1, tiers - 1)) * t;
+        // Front & Back Horizontal Frame Beams
+        [-W / 2 + 25, W / 2 - 25].forEach((bz, bi) => {
+          addPartInternal({
+            name: `Beam Frame Tray T${t + 1}-${bi === 0 ? 'Blk' : 'Dpn'}`, code: `TRY-BEM-${t + 1}${bi + 1}`, group: 'Rak Tray', combinedId: rckGroupId, category: 'Frame Alas',
+            kind: 'hollow_shs', layerId: 'layer_frame', materialId: 'painted_dark',
+            w: L - 50, h: 40, d: 35, thick: 2.5, x: 0, y: sy - 20, z: bz
+          });
+        });
+        // Left & Right Side Tie Bars
+        [-L / 2 + 25, L / 2 - 25].forEach((sx, si) => {
+          addPartInternal({
+            name: `Palang Samping Tray T${t + 1}-${si === 0 ? 'Kiri' : 'Kanan'}`, code: `TRY-SID-${t + 1}${si + 1}`, group: 'Rak Tray', combinedId: rckGroupId, category: 'Frame Alas',
+            kind: 'hollow_shs', layerId: 'layer_frame', materialId: 'painted_dark',
+            w: 35, h: 40, d: W - 50, thick: 2.5, x: sx, y: sy - 20, z: 0
+          });
+        });
+
+        // Side-by-side pairs (default 4 pasang) of 2 close-set hollow support bars per tray bay!
+        for (let p = 0; p < pairs; p++) {
+          const bayCx = -L / 2 + 60 + bayWidth * (p + 0.5);
+          [-pairGap / 2, pairGap / 2].forEach((off, hi) => {
+            addPartInternal({
+              name: `Holo Penopang Tray T${t + 1}-P${p + 1}${hi === 0 ? 'A' : 'B'}`, code: `TRY-HLO-${t + 1}${p + 1}${hi + 1}`, group: 'Rak Tray', combinedId: rckGroupId, category: 'Holo Penopang Tray',
+              kind: 'hollow_shs', layerId: 'layer_mech', materialId: 'ral_orange',
+              w: 30, h: 30, d: W - 40, thick: 2, x: bayCx + off, y: sy + 15, z: 0,
+              explodeDir: [0, 0.25 + t * 0.2, 0]
+            });
+          });
+          if (withBoxes) {
+            const trayW = Math.max(120, Math.min(bayWidth - 26, pairGap + 95));
+            addPartInternal({
+              name: `Tray Persegi Panjang T${t + 1}-P${p + 1}`, code: `TRY-BOX-${t + 1}${p + 1}`, group: 'Rak Tray', combinedId: rckGroupId, category: 'Tray Industri',
+              kind: 'ind_box', layerId: 'layer_5p', materialId: p % 2 === 0 ? 'ral_blue' : 'painted_yel',
+              w: Math.round(trayW), h: 58, d: Math.max(240, W - 75), thick: 6,
+              x: bayCx, y: sy + 30 + 29, z: 0,
+              explodeDir: [0, 0.4 + t * 0.25, 0.8]
+            });
+          }
+        }
+      }
+    } else if (rackType === 'cantilever') {
       // MODEL 3: RAK KANTILEVER (Tiang Tengah Berat + Lengan Kantilever Kiri-Kanan untuk Pipa/Profil Panjang)
       [-L * 0.34, L * 0.34].forEach((px, i) => {
         addPartInternal({
@@ -5253,32 +5460,44 @@
   }
 
   function openRackModal() {
-    showModal('Generator Parametrik — 4 Model Rak Industri (Warna Standar RAL)', `
+    showModal('Generator Parametrik — 5 Model Rak Industri (Warna Standar RAL)', `
       <div class="space-y-2.5">
         <div>
           <label class="text-[10px] text-cad-muted">Pilih Model Rak Industri</label>
           <select id="rck-type" class="cad-select w-full mt-0.5">
-            <option value="heavy_pallet">1. Rak Pallet Heavy-Duty (Tiang Biru RAL 5010 + Beam Oranye RAL 2004)</option>
-            <option value="flow_rack">2. Rak Flow / Gravity FIFO (Hijau Industri RAL 6011 + Rel Miring 6°)</option>
-            <option value="cantilever">3. Rak Kantilever Pipa/Profil (Kuning Safety RAL 1003 + Tiang Anthracite)</option>
-            <option value="parts_bin">4. Rak Bin Sparepart 5P (Teal Workshop RAL 5021 + Bin Kanban)</option>
+            <option value="tray_rack">1. Rak Tray Persegi Panjang (4 Pasang Holo Penopang — Adjustable)</option>
+            <option value="heavy_pallet">2. Rak Pallet Heavy-Duty (Tiang Biru RAL 5010 + Beam Oranye RAL 2004)</option>
+            <option value="flow_rack">3. Rak Flow / Gravity FIFO (Hijau Industri RAL 6011 + Rel Miring 6°)</option>
+            <option value="cantilever">4. Rak Kantilever Pipa/Profil (Kuning Safety RAL 1003 + Tiang Anthracite)</option>
+            <option value="parts_bin">5. Rak Bin Sparepart 5P (Teal Workshop RAL 5021 + Bin Kanban)</option>
           </select>
         </div>
         <div class="grid grid-cols-2 gap-2.5">
-          <div><label class="text-[10px] text-cad-muted">Panjang Rak (mm)</label><input id="rck-l" type="number" value="1600" class="cad-input w-full" /></div>
-          <div><label class="text-[10px] text-cad-muted">Lebar / Kedalaman (mm)</label><input id="rck-w" type="number" value="600" class="cad-input w-full" /></div>
-          <div><label class="text-[10px] text-cad-muted">Tinggi Rak (mm)</label><input id="rck-h" type="number" value="2000" class="cad-input w-full" /></div>
+          <div><label class="text-[10px] text-cad-muted">Panjang Rak (mm)</label><input id="rck-l" type="number" value="1800" class="cad-input w-full" /></div>
+          <div><label class="text-[10px] text-cad-muted">Lebar / Kedalaman (mm)</label><input id="rck-w" type="number" value="700" class="cad-input w-full" /></div>
+          <div><label class="text-[10px] text-cad-muted">Tinggi Rak (mm)</label><input id="rck-h" type="number" value="1800" class="cad-input w-full" /></div>
           <div><label class="text-[10px] text-cad-muted">Jumlah Tingkat</label><input id="rck-t" type="number" value="4" min="2" max="6" class="cad-input w-full" /></div>
+        </div>
+        <div id="rck-tray-opts" class="grid grid-cols-2 gap-2.5 p-2 rounded border border-cad-border bg-cad-surface/60">
+          <div><label class="text-[10px] text-cyan-400">Jumlah Pasang Holo ke Samping</label><input id="rck-pairs" type="number" value="4" min="2" max="8" class="cad-input w-full mt-0.5" /></div>
+          <div><label class="text-[10px] text-cyan-400">Jarak 2 Holo per Pasang (mm)</label><input id="rck-pair-gap" type="number" value="140" min="55" max="320" class="cad-input w-full mt-0.5" /></div>
         </div>
       </div>
       <label class="flex items-center gap-2 mt-2 text-[11px] cursor-pointer">
         <input id="rck-box" type="checkbox" checked class="accent-cyan-400" />
-        <span>Sertakan Box / Bin / Pipa Material pada Rak</span>
+        <span>Sertakan Tray / Box / Bin / Pipa Material pada Rak</span>
       </label>
     `, `
       <button class="tool-btn" id="m-cancel">Batal</button>
       <button class="tool-btn active" id="m-build-rck">Tambahkan Rak 3D</button>
     `);
+    const typeSel = document.getElementById('rck-type');
+    const trayOpts = document.getElementById('rck-tray-opts');
+    if (typeSel && trayOpts) {
+      typeSel.addEventListener('change', () => {
+        trayOpts.style.display = typeSel.value === 'tray_rack' ? 'grid' : 'none';
+      });
+    }
     document.getElementById('m-cancel').onclick = closeModal;
     document.getElementById('m-build-rck').onclick = () => {
       generateStorageRack({
@@ -5287,6 +5506,8 @@
         width: document.getElementById('rck-w').value,
         height: document.getElementById('rck-h').value,
         tiers: document.getElementById('rck-t').value,
+        pairs: document.getElementById('rck-pairs').value,
+        pairGap: document.getElementById('rck-pair-gap').value,
         withBoxes: document.getElementById('rck-box').checked
       });
       closeModal(); switchViewportTab('3d');
@@ -5743,7 +5964,7 @@
     document.getElementById('sim-btn-label').textContent = state.simRunning ? 'Hentikan' : 'Simulasi';
     document.getElementById('btn-sim-play').classList.toggle('active', state.simRunning);
     if (!state.simRunning) {
-      state.parts.forEach(p => applyPartTransformToMesh(p));
+      state.parts.forEach(p => { if (p.mesh) p.mesh.scale.set(1, 1, 1); applyPartTransformToMesh(p); });
       if (simLinkGroup) { while (simLinkGroup.children.length) simLinkGroup.remove(simLinkGroup.children[0]); }
       const hudSim = document.getElementById('hud-sim-sensor');
       if (hudSim) hudSim.classList.add('hidden');
@@ -5761,7 +5982,14 @@
     else if (op === 'MEJA' || op === 'WORKBENCH') generateWorkbench({ length: parts[1] || 1500, width: parts[2] || 750, height: parts[3] || 850 });
     else if (op === 'TROLI' || op === 'TROLLEY') generateTrolley({ length: parts[1] || 1000, width: parts[2] || 600, height: parts[3] || 950 });
     else if (op === 'KARAKURI') generateKarakuri({});
-    else if (op === 'RAK' || op === 'RACK') generateStorageRack({ length: parts[1] || 1600, width: parts[2] || 600, height: parts[3] || 2000, tiers: parts[4] || 4 });
+    else if (op === 'RAK' || op === 'RACK') {
+      const sub = (parts[1] || '').toUpperCase();
+      if (sub === 'TRAY') generateStorageRack({ rackType: 'tray_rack', pairs: parts[2] || 4, pairGap: parts[3] || 140 });
+      else if (sub === 'FLOW') generateStorageRack({ rackType: 'flow_rack' });
+      else if (sub === 'CANTILEVER') generateStorageRack({ rackType: 'cantilever' });
+      else if (sub === 'BIN') generateStorageRack({ rackType: 'parts_bin' });
+      else generateStorageRack({ length: parts[1] || 1600, width: parts[2] || 600, height: parts[3] || 2000, tiers: parts[4] || 4 });
+    }
     else if (op === 'PALLET') generateIndustrialPallet({});
     else if (op === 'QCBOX') generateQCStation({});
     else if (op === '5P') generate5PShadowBoard({ slots: parts[1] || 20 });

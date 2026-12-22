@@ -1,4 +1,4 @@
-const CACHE_NAME = 'induscad-3d-v3-netfirst';
+const CACHE_NAME = 'induscad-3d-v5-netfirst';
 const ASSETS = ['./', './index.html', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', event => {
