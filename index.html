@@ -191,6 +191,9 @@
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
   </style>
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   <meta name="theme-color" content="#1e222a" />
   <link rel="manifest" href="manifest.json" />
 </head>
@@ -2936,9 +2939,9 @@
             const slotOffset = idx * (bw + 28) * connectedConv.dirSign;
             const targetEntryX = connectedConv.entryX - slotOffset;
             tx = THREE.MathUtils.lerp(krkEndX, targetEntryX, f);
-            ty = THREE.MathUtils.lerp(krkEndY, cUnit.maxY + (bh / 2) + 3, f);
+            ty = THREE.MathUtils.lerp(krkEndY, cUnit.surfaceYAt(targetEntryX) + (bh / 2) + 3, f);
             tz = THREE.MathUtils.lerp(b.z, cUnit.centerZ, f);
-            trz = THREE.MathUtils.lerp(slopeRad, 0, f);
+            trz = THREE.MathUtils.lerp(slopeRad, cUnit.slopeRad || 0, f);
           } else if (connectedConv && cycK < 0.94) {
             // Phase 3 (CONNECTED): Continues moving forward along THIS connected Roller Conveyor (anti-overlap!)
             const f = (cycK - 0.56) / 0.38;
@@ -2954,9 +2957,9 @@
               else tx = Math.max(tx, prevConvEdgeX + (bw / 2) + 24);
             }
             prevConvEdgeX = dir > 0 ? (tx - bw / 2) : (tx + bw / 2);
-            ty = cUnit.maxY + (bh / 2) + 3;
+            ty = cUnit.surfaceYAt(tx) + (bh / 2) + 3;
             tz = cUnit.centerZ;
-            trz = 0;
+            trz = cUnit.slopeRad || 0;
           } else if (!connectedConv && cycK < 0.90) {
             // Disconnected: rests cleanly at Karakuri output Sensor Box
             tx = krkEndX;
@@ -2979,39 +2982,65 @@
         });
       });
 
-      // 1C. Move boxes placed directly on EACH Roller Conveyor unit independently (strictly within its own span & anti-overlap!)
-      const cPhase = (state.simTime * 0.18) % 1;
-      simPlan.conveyorEntries.forEach(({ unit, boxes }) => {
-        if (!boxes.length) return;
-        const sorted = [...boxes].sort((a, b) => b.x - a.x);
-        let prevBackEdgeX = Infinity;
+      // 1C. Move boxes & multi-tier stacks on EACH Roller Conveyor unit along its EXACT slope — smooth, orderly & ZERO collisions!
+      simPlan.conveyorEntries.forEach(({ unit, stacks }) => {
+        if (!stacks || !stacks.length) return;
+        const sRad = unit.slopeRad || 0;
+        const cosS = Math.cos(sRad);
+        const sinS = Math.sin(sRad);
 
-        sorted.forEach(b => {
-          const bw = b.w || 200;
-          const bh = b.h || 120;
-          const minX = unit.minX + (bw / 2) + 12;
-          const maxX = Math.max(minX, unit.maxX - (bw / 2) - 18);
-          const startX = Math.min(maxX, Math.max(minX, b.x));
-          const travelSpan = Math.max(0, maxX - startX);
-          const frac = cPhase < 0.78 ? (cPhase / 0.78) : (cPhase < 0.90 ? 1 : 0);
-          let tx = startX + travelSpan * frac;
+        // Sort stacks front-to-back (highest X first) and guarantee non-overlapping orderly spacing
+        const sorted = [...stacks].sort((a, b) => b.base.x - a.base.x);
+        const padGap = 42;
+        const maxW = Math.max(...sorted.map(st => st.stackW));
+        const minTrackX = unit.minX + maxW / 2 + 16;
+        const maxTrackX = Math.max(minTrackX + 40, unit.maxX - maxW / 2 - 20);
+        const trackSpan = Math.max(60, maxTrackX - minTrackX);
 
-          if (prevBackEdgeX !== Infinity) {
-            tx = Math.min(tx, prevBackEdgeX - (bw / 2) - 24);
+        // Build clean non-overlapping relative offsets along a continuous smooth loop so all stacks move at identical speed!
+        const slotOffsets = [];
+        let cursorOffset = 0;
+        sorted.forEach((st, idx) => {
+          if (idx === 0) {
+            slotOffsets.push(0);
+          } else {
+            const prevSt = sorted[idx - 1];
+            const minCenterDist = (prevSt.stackW / 2) + (st.stackW / 2) + padGap;
+            const userDist = Math.max(0, prevSt.base.x - st.base.x);
+            cursorOffset += Math.max(minCenterDist, userDist);
+            slotOffsets.push(cursorOffset);
           }
-          tx = Math.max(minX, tx);
-          prevBackEdgeX = tx - (bw / 2);
+        });
+        const totalTrainLen = cursorOffset + maxW + padGap;
+        const loopSpan = Math.max(trackSpan, totalTrainLen + 40);
+        const speedTravel = (state.simTime * 110) % loopSpan;
 
-          const ty = unit.maxY + (bh / 2) + 3;
-          deltaMap[b.id] = {
-            dx: tx - b.x,
-            dy: ty - b.y,
-            dz: 0,
-            drx: 0,
-            dry: 0,
-            drz: 0,
-            sx: 1, sy: 1, sz: 1
-          };
+        sorted.forEach((st, idx) => {
+          // Uniform smooth position along the loop, mapped cleanly onto [minTrackX, maxTrackX]
+          const rawPos = ((sorted[0].base.x - minTrackX) - slotOffsets[idx] + speedTravel) % loopSpan;
+          const normPos = rawPos < 0 ? rawPos + loopSpan : rawPos;
+          const bx = minTrackX + (normPos / loopSpan) * trackSpan;
+          const surfY = unit.surfaceYAt(bx);
+
+          // Place EVERY tier in this vertical stack along the exact sloped normal vector (-sinS, cosS)!
+          let cumH = 2;
+          st.items.forEach(b => {
+            const bh = b.h || 120;
+            const centerOffset = cumH + bh / 2;
+            const tx = bx - sinS * centerOffset;
+            const ty = surfY + cosS * centerOffset;
+            const baseRad = THREE.MathUtils.degToRad(b.rz || 0);
+            deltaMap[b.id] = {
+              dx: tx - b.x,
+              dy: ty - b.y,
+              dz: 0,
+              drx: 0,
+              dry: 0,
+              drz: sRad - baseRad,
+              sx: 1, sy: 1, sz: 1
+            };
+            cumH += bh + 2;
+          });
         });
       });
 
@@ -3124,6 +3153,7 @@
     const rollerD = Number(cfg.rollerDia) || 50;
     const pitch = Number(cfg.pitch) || 100;
     const frameT = Number(cfg.frameThick) || 3;
+    const slopeDeg = Math.max(-20, Math.min(20, Number(cfg.slope) || 0));
     const powered = !!cfg.powered;
     const clearFirst = cfg.clear === true;
 
@@ -3131,107 +3161,115 @@
     else if (state.parts.length) pushUndoSnapshot();
     const startIdx = state.parts.length;
     const offsetX = clearFirst ? 0 : getNonOverlappingOffsetX(L);
-    if (!state.parts.length) state.projectName = `Roller Conveyor ${L}×${W}×${H} mm`;
+    const slopeLbl = slopeDeg !== 0 ? ` (${slopeDeg}°)` : '';
+    if (!state.parts.length) state.projectName = `Roller Conveyor ${L}×${W}×${H} mm${slopeLbl}`;
+
+    const convGroupId = 'cmb_conv_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
+    const slopeRad = THREE.MathUtils.degToRad(slopeDeg);
+    const tanS = Math.tan(slopeRad);
+    const yAt = xPos => H + tanS * xPos;
 
     const frameH = 90;
     const frameW = 40;
     const frameY = H - frameH / 2 - 15;
     const halfW = W / 2;
 
-    // 1. Side Frames (Left & Right C-Channel)
+    // 1. Side Frames (Left & Right C-Channel) — grouped in convGroupId, tilted by slopeDeg!
     addPartInternal({
-      name: 'Frame Samping Kiri (C-Channel)', code: 'CNV-FRM-L', group: 'Conveyor Roller', category: 'Struktur Frame',
+      name: 'Frame Samping Kiri (C-Channel)', code: 'CNV-FRM-L', group: 'Conveyor Roller', combinedId: convGroupId, category: 'Struktur Frame',
       kind: 'c_channel', layerId: 'layer_frame', materialId: 'painted_blue',
-      w: L, h: frameH, d: frameW, thick: frameT, x: 0, y: frameY, z: -halfW, explodeDir: [0, 0, -1]
+      w: L, h: frameH, d: frameW, thick: frameT, x: 0, y: frameY, z: -halfW, rz: slopeDeg, explodeDir: [0, 0, -1]
     });
     addPartInternal({
-      name: 'Frame Samping Kanan (C-Channel)', code: 'CNV-FRM-R', group: 'Conveyor Roller', category: 'Struktur Frame',
+      name: 'Frame Samping Kanan (C-Channel)', code: 'CNV-FRM-R', group: 'Conveyor Roller', combinedId: convGroupId, category: 'Struktur Frame',
       kind: 'c_channel', layerId: 'layer_frame', materialId: 'painted_blue',
-      w: L, h: frameH, d: frameW, thick: frameT, x: 0, y: frameY, z: halfW, ry: 180, explodeDir: [0, 0, 1]
+      w: L, h: frameH, d: frameW, thick: frameT, x: 0, y: frameY, z: halfW, ry: 180, rz: -slopeDeg, explodeDir: [0, 0, 1]
     });
 
-    // 2. Cross Members
+    // 2. Cross Members following exact conveyor inclination
     const crossCount = L >= 1800 ? 4 : 3;
     for (let i = 0; i < crossCount; i++) {
       const cx = -L / 2 + 120 + ((L - 240) / (crossCount - 1)) * i;
+      const cy = yAt(cx) - frameH / 2 - 37;
       addPartInternal({
-        name: `Cross Member Penguat 0${i + 1}`, code: `CNV-CRS-0${i + 1}`, group: 'Conveyor Roller', category: 'Struktur Frame',
+        name: `Cross Member Penguat 0${i + 1}`, code: `CNV-CRS-0${i + 1}`, group: 'Conveyor Roller', combinedId: convGroupId, category: 'Struktur Frame',
         kind: 'hollow_shs', layerId: 'layer_frame', materialId: 'painted_blue',
-        w: W - frameW, h: 40, d: 40, thick: 2, x: cx, y: frameY - 22, z: 0, ry: 90, explodeDir: [0, -0.5, 0]
+        w: W - frameW, h: 40, d: 40, thick: 2, x: cx, y: cy, z: 0, ry: 90, explodeDir: [0, -0.5, 0]
       });
     }
 
-    // 3. Individual Detailed Rollers (Tube + Shaft + End Caps) — each conveyor has its own unique convUnitId!
-    const convUnitId = 'conv_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
+    // 3. Individual Detailed Rollers following exact conveyor inclination — tagged with convUnitId & slopeDeg!
     const count = Math.max(4, Math.min(28, Math.floor((L - 100) / pitch)));
     const startX = -((count - 1) * pitch) / 2;
     for (let i = 0; i < count; i++) {
       const rx = startX + i * pitch;
+      const ry = yAt(rx) - rollerD / 2;
       addPartInternal({
         name: `Roller ${String(i + 1).padStart(2, '0')} (Ø${rollerD} mm)`, code: `CNV-RLR-${String(i + 1).padStart(2, '0')}`,
-        group: 'Conveyor Roller', category: 'Komponen Mekanik',
+        group: 'Conveyor Roller', combinedId: convGroupId, category: 'Komponen Mekanik',
         kind: 'roller', layerId: 'layer_mech', materialId: 'galvanized',
         w: rollerD, h: rollerD, d: W - frameW, thick: 2,
-        x: rx, y: H - rollerD / 2, z: 0, explodeDir: [0, 1.1, 0], simRole: 'roller_spin',
-        simMeta: { convUnitId }
+        x: rx, y: ry, z: 0, explodeDir: [0, 1.1, 0], simRole: 'roller_spin',
+        simMeta: { convUnitId: convGroupId, slopeDeg, rollerD }
       });
     }
 
-    // 4. Support Legs + Adjustable Leveling Feet
+    // 4. Support Legs + Adjustable Leveling Feet (heights automatically match sloped frame!)
     const legPairs = L >= 2200 ? 3 : 2;
-    const legH = Math.max(150, frameY - frameH / 2 - 70);
     for (let p = 0; p < legPairs; p++) {
       const lx = -L / 2 + 180 + ((L - 360) / (legPairs - 1)) * p;
+      const legTopY = yAt(lx) - frameH - 15;
+      const legH = Math.max(120, legTopY - 70);
       [-halfW + 10, halfW - 10].forEach((lz, sIdx) => {
         const sideLbl = sIdx === 0 ? 'Kiri' : 'Kanan';
         addPartInternal({
-          name: `Kaki Penopang ${p + 1}-${sideLbl}`, code: `CNV-LEG-${p + 1}${sIdx + 1}`, group: 'Conveyor Roller', category: 'Struktur Kaki',
+          name: `Kaki Penopang ${p + 1}-${sideLbl}`, code: `CNV-LEG-${p + 1}${sIdx + 1}`, group: 'Conveyor Roller', combinedId: convGroupId, category: 'Struktur Kaki',
           kind: 'hollow_shs', layerId: 'layer_frame', materialId: 'painted_dark',
           w: legH, h: 40, d: 40, thick: 2, x: lx, y: 70 + legH / 2, z: lz, rz: 90,
           explodeDir: [0, -0.9, sIdx === 0 ? -0.5 : 0.5]
         });
         addPartInternal({
-          name: `Kaki Leveling ${p + 1}-${sideLbl}`, code: `CNV-FT-${p + 1}${sIdx + 1}`, group: 'Conveyor Roller', category: 'Aksesori',
+          name: `Kaki Leveling ${p + 1}-${sideLbl}`, code: `CNV-FT-${p + 1}${sIdx + 1}`, group: 'Conveyor Roller', combinedId: convGroupId, category: 'Aksesori',
           kind: 'level_foot', layerId: 'layer_fast', materialId: 'rubber',
           w: 60, h: 75, d: 60, thick: 16, x: lx, y: 37.5, z: lz,
           explodeDir: [0, -1.4, sIdx === 0 ? -0.5 : 0.5]
         });
       });
-      // Leg horizontal brace
       addPartInternal({
-        name: `Palang Kaki 0${p + 1}`, code: `CNV-BRC-0${p + 1}`, group: 'Conveyor Roller', category: 'Struktur Kaki',
+        name: `Palang Kaki 0${p + 1}`, code: `CNV-BRC-0${p + 1}`, group: 'Conveyor Roller', combinedId: convGroupId, category: 'Struktur Kaki',
         kind: 'hollow_shs', layerId: 'layer_frame', materialId: 'painted_dark',
-        w: W - 40, h: 35, d: 35, thick: 2, x: lx, y: 200, z: 0, ry: 90, explodeDir: [0, -1.1, 0]
+        w: W - 40, h: 35, d: 35, thick: 2, x: lx, y: Math.min(200, 70 + legH * 0.45), z: 0, ry: 90, explodeDir: [0, -1.1, 0]
       });
     }
 
-    // 5. Side Guide Rails & End Stopper
+    // 5. Side Guide Rails & End Stopper following exact inclination
     [-halfW + 8, halfW - 8].forEach((gz, idx) => {
       addPartInternal({
-        name: `Rel Pemandu Samping ${idx === 0 ? 'Kiri' : 'Kanan'}`, code: `CNV-GR-${idx + 1}`, group: 'Conveyor Roller', category: 'Aksesori',
+        name: `Rel Pemandu Samping ${idx === 0 ? 'Kiri' : 'Kanan'}`, code: `CNV-GR-${idx + 1}`, group: 'Conveyor Roller', combinedId: convGroupId, category: 'Aksesori',
         kind: 'angle_iron', layerId: 'layer_fast', materialId: 'sus304',
-        w: L - 40, h: 45, d: 30, thick: 3, x: 0, y: H + 15, z: gz, explodeDir: [0, 1.5, idx === 0 ? -0.7 : 0.7]
+        w: L - 40, h: 45, d: 30, thick: 3, x: 0, y: H + 15, z: gz, rz: slopeDeg, explodeDir: [0, 1.5, idx === 0 ? -0.7 : 0.7]
       });
     });
     addPartInternal({
-      name: 'End Stopper Penghenti Material', code: 'CNV-STP-01', group: 'Conveyor Roller', category: 'Aksesori',
+      name: 'End Stopper Penghenti Material', code: 'CNV-STP-01', group: 'Conveyor Roller', combinedId: convGroupId, category: 'Aksesori',
       kind: 'plate', layerId: 'layer_fast', materialId: 'painted_yel',
-      w: 10, h: 85, d: W - 20, thick: 10, x: L / 2 - 12, y: H + 20, z: 0, rx: 0, rz: 90, explodeDir: [1.2, 0.8, 0]
+      w: 10, h: 85, d: W - 20, thick: 10, x: L / 2 - 12, y: yAt(L / 2 - 12) + 20, z: 0, rx: 0, rz: 90 + slopeDeg, explodeDir: [1.2, 0.8, 0]
     });
 
     // 6. Optional Powered Drive Motor
     if (powered) {
       addPartInternal({
-        name: 'Motor Penggerak & Gearbox', code: 'CNV-MTR-01', group: 'Conveyor Roller', category: 'Transmisi Mekanik',
+        name: 'Motor Penggerak & Gearbox', code: 'CNV-MTR-01', group: 'Conveyor Roller', combinedId: convGroupId, category: 'Transmisi Mekanik',
         kind: 'cylinder', layerId: 'layer_mech', materialId: 'painted_dark',
-        w: 140, h: 240, d: 140, thick: 10, x: -L / 2 + 220, y: frameY - 95, z: halfW + 90, rz: 90, explodeDir: [0, -0.4, 1.4]
+        w: 140, h: 240, d: 140, thick: 10, x: -L / 2 + 220, y: yAt(-L / 2 + 220) - 140, z: halfW + 90, rz: 90, explodeDir: [0, -0.4, 1.4]
       });
     }
 
     shiftNewlyAddedParts(startIdx, offsetX);
     refreshAllUI();
     focusSelectedOrAll();
-    logCmd(`Menambahkan Roller Conveyor ${L}×${W}×${H} mm (total ${state.parts.length} part)`);
+    toast(`Roller Conveyor ${L}×${W}×${H} mm${slopeLbl} ditambahkan dalam 1 Group (klik "Pisahkan" jika ingin mengedit part satuan).`);
+    logCmd(`Menambahkan Roller Conveyor ${L}×${W}×${H} mm${slopeLbl} (total ${state.parts.length} part)`);
   }
 
   // B. DETAILED INDUSTRIAL WORKBENCH GENERATOR
@@ -3628,6 +3666,22 @@
       const cBox = new THREE.Box3();
       rList.forEach(r => cBox.expandByObject(r.mesh));
       if (cBox.isEmpty()) return;
+      // Fit exact live 3D inclination line directly from roller centers (works for modal slope AND manual 3D rotation!)
+      const byX = [...rList].sort((a, b) => a.x - b.x);
+      const rFirst = byX[0];
+      const rLast = byX[byX.length - 1];
+      const startX = rFirst.x;
+      const endX = rLast.x;
+      const startTopY = rFirst.y + (rFirst.h || 50) / 2;
+      const endTopY = rLast.y + (rLast.h || 50) / 2;
+      const spanX = Math.max(1, endX - startX);
+      const dySpan = endTopY - startTopY;
+      const slopeRad = byX.length >= 2 ? Math.atan2(dySpan, spanX) : THREE.MathUtils.degToRad((rFirst.simMeta && rFirst.simMeta.slopeDeg) || 0);
+      const surfaceYAt = xPos => {
+        if (byX.length < 2) return startTopY;
+        const t = Math.max(0, Math.min(1, (xPos - startX) / spanX));
+        return startTopY + t * dySpan;
+      };
       units.push({
         id: uid,
         rollers: rList,
@@ -3636,7 +3690,13 @@
         maxY: cBox.max.y,
         minZ: cBox.min.z,
         maxZ: cBox.max.z,
-        centerZ: (cBox.min.z + cBox.max.z) / 2
+        centerZ: (cBox.min.z + cBox.max.z) / 2,
+        startX,
+        endX,
+        startTopY,
+        endTopY,
+        slopeRad,
+        surfaceYAt
       });
     });
     return units;
@@ -3702,17 +3762,47 @@
     });
 
     const conveyorEntries = convUnits.map(unit => {
-      const halfZ = ((unit.maxZ - unit.minZ) / 2) + 35;
-      const boxes = state.parts.filter(b => {
+      const halfZ = ((unit.maxZ - unit.minZ) / 2) + 40;
+      // 1) Detect Level-1 base boxes resting directly on THIS conveyor's exact sloped roller surface
+      const baseBoxes = state.parts.filter(b => {
         if (!isMovableBoxPart(b) || claimedBoxIds.has(b.id)) return false;
-        if (b.x < unit.minX - 20 || b.x > unit.maxX + 20) return false;
+        if (b.x < unit.minX - 25 || b.x > unit.maxX + 25) return false;
         if (Math.abs(b.z - unit.centerZ) > halfZ) return false;
+        const surfY = unit.surfaceYAt(b.x);
         const boxBottomY = b.y - (b.h || 100) / 2;
-        return boxBottomY >= unit.maxY - 80 && boxBottomY <= unit.maxY + 220;
+        return boxBottomY >= surfY - 85 && boxBottomY <= surfY + 130;
       });
-      boxes.forEach(b => { claimedBoxIds.add(b.id); conveyorBoxIds.add(b.id); });
+      baseBoxes.forEach(b => { claimedBoxIds.add(b.id); conveyorBoxIds.add(b.id); });
+
+      // 2) Detect upper-tier stacked boxes (Tingkat 2, 3, ...) resting on top of each base box!
+      const stacks = baseBoxes.map(base => ({ base, items: [base], stackW: base.w || 200 }));
+      let addedTier = true;
+      while (addedTier) {
+        addedTier = false;
+        stacks.forEach(st => {
+          const topBox = st.items[st.items.length - 1];
+          const topBoxTopY = topBox.y + (topBox.h || 100) / 2;
+          const nextUpper = state.parts.find(cand => {
+            if (!isMovableBoxPart(cand) || claimedBoxIds.has(cand.id)) return false;
+            const candBottomY = cand.y - (cand.h || 100) / 2;
+            const dxOk = Math.abs(cand.x - topBox.x) <= ((topBox.w || 200) / 2 + (cand.w || 200) / 2) * 0.78;
+            const dzOk = Math.abs(cand.z - topBox.z) <= ((topBox.d || 200) / 2 + (cand.d || 200) / 2) * 0.78;
+            const dyOk = candBottomY >= topBoxTopY - 45 && candBottomY <= topBoxTopY + 100;
+            return dxOk && dzOk && dyOk;
+          });
+          if (nextUpper) {
+            claimedBoxIds.add(nextUpper.id);
+            conveyorBoxIds.add(nextUpper.id);
+            st.items.push(nextUpper);
+            st.stackW = Math.max(st.stackW, nextUpper.w || 200);
+            addedTier = true;
+          }
+        });
+      }
+
+      const boxes = stacks.flatMap(st => st.items);
       if (boxes.length) conveyorActiveUnitIds.add(unit.id);
-      return { unit, boxes };
+      return { unit, boxes, stacks };
     });
 
     return {
@@ -5353,6 +5443,7 @@
         <div><label class="text-[10px] text-cad-muted">Diameter Roller (mm)</label><input id="cnv-rd" type="number" value="50" min="32" max="90" class="cad-input w-full" /></div>
         <div><label class="text-[10px] text-cad-muted">Jarak / Pitch Roller (mm)</label><input id="cnv-p" type="number" value="100" min="60" max="250" class="cad-input w-full" /></div>
         <div><label class="text-[10px] text-cad-muted">Ketebalan Frame (mm)</label><input id="cnv-t" type="number" value="3" min="2" max="8" class="cad-input w-full" /></div>
+        <div class="col-span-2"><label class="text-[10px] text-cyan-400">Kemiringan Conveyor (°) — 0° Datar, Negatif (-) Turun, Positif (+) Naik</label><input id="cnv-slope" type="number" value="0" min="-20" max="20" step="1" class="cad-input w-full mt-0.5" /></div>
       </div>
       <label class="flex items-center gap-2 mt-2 text-[11px] cursor-pointer">
         <input id="cnv-pow" type="checkbox" class="accent-cyan-400" />
@@ -5371,6 +5462,7 @@
         rollerDia: document.getElementById('cnv-rd').value,
         pitch: document.getElementById('cnv-p').value,
         frameThick: document.getElementById('cnv-t').value,
+        slope: document.getElementById('cnv-slope').value,
         powered: document.getElementById('cnv-pow').checked
       });
       closeModal();
@@ -6602,6 +6694,19 @@
 })();
 </script>
 
-<script>if('serviceWorker' in navigator){window.addEventListener('load',()=>{navigator.serviceWorker.register('./sw.js').catch(()=>{});});}</script>
+<script>
+(function(){
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.getRegistrations().then(regs => {
+      regs.forEach(r => r.unregister().catch(() => {}));
+    }).catch(() => {});
+  }
+  if ('caches' in window) {
+    caches.keys().then(keys => {
+      keys.forEach(k => caches.delete(k).catch(() => {}));
+    }).catch(() => {});
+  }
+})();
+</script>
 </body>
 </html>

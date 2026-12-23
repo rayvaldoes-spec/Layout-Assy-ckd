@@ -1,30 +1,22 @@
-const CACHE_NAME = 'induscad-3d-v5-netfirst';
-const ASSETS = ['./', './index.html', './manifest.json', './icon.svg'];
-
-self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS)));
+// Self-destructing Service Worker: menghapus semua cache lama & otomatis memuat ulang halaman GitHub Pages terbaru
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', event => {
   event.waitUntil(
-    caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE_NAME).map(k => caches.delete(k))))
+    caches.keys()
+      .then(keys => Promise.all(keys.map(k => caches.delete(k))))
+      .then(() => self.registration.unregister())
+      .then(() => self.clients.matchAll({ type: 'window' }))
+      .then(clients => {
+        clients.forEach(client => {
+          if (client.url && 'navigate' in client) client.navigate(client.url);
+        });
+      })
   );
-  self.clients.claim();
 });
 
-// Network-First: selalu ambil versi terbaru dari GitHub Pages saat online, fallback cache hanya saat offline
 self.addEventListener('fetch', event => {
-  if (event.request.method !== 'GET') return;
-  event.respondWith(
-    fetch(event.request)
-      .then(res => {
-        if (res && res.status === 200) {
-          const clone = res.clone();
-          caches.open(CACHE_NAME).then(cache => cache.put(event.request, clone));
-        }
-        return res;
-      })
-      .catch(() => caches.match(event.request))
-  );
+  event.respondWith(fetch(event.request, { cache: 'no-store' }));
 });
